@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useHost, libraryKey, type LocalProgress } from "./HostContext";
 import { pluginCommand, pluginError, releaseMedia, onPluginAuthSuccess, onPluginAuthFailure, type InstalledPlugin, type PreparedMedia, type PlaybackChoices } from "./client";
-import { NextEpisode } from './nextEpisode';
+import { NextEpisode, type PreparationTransport } from './nextEpisode';
 import { playbackTiming } from './playbackTiming';
 import { initialPlaybackSelection, rememberPlaybackSelection, type PlaybackSelection } from "./playbackSelection";
 import { usePluginRequests } from "./usePluginRequests";
@@ -71,21 +71,26 @@ export default function PluginMediaDetail({ plugin, mediaId, onBack, manage, act
   const failedWhileHidden = useRef(false);
   const transitioning = useRef(false), bufferAhead = useRef(0), playing = useRef(false);
   const durationRef = useRef(0), pagePending = useRef('');
-  const prefetch = useMemo(() => new NextEpisode({
+  const coldWarm = useRef(false);
+  const preparationTransport = useMemo<PreparationTransport>(() => ({
     prepare: (params, requestId) => pluginCommand<PreparedMedia>('media.prepare', { ...params, requestId }, { notifyAuth: false }),
     cancel: requestId => { void pluginCommand('cancel', { requestId }).catch(() => {}); },
     release: releaseMedia,
     warm: async (media, params, signal) => {
-      if (!viewActive.current || !playing.current || document.hidden || signal.aborted) return false;
+      const allowed = () => viewActive.current && (playing.current || coldWarm.current) && !document.hidden && !signal.aborted;
+      if (!allowed()) return false;
       const args = params.args as { playlistId?: string; episodeId: string };
       const saved = await pluginCommand<LocalProgress | null>('library.progress.get', { pluginId: plugin.meta.id, mediaId, playlistId: args.playlistId, episodeId: args.episodeId });
-      if (!viewActive.current || !playing.current || document.hidden || signal.aborted) return false;
+      if (!allowed()) return false;
       const result = await pluginCommand<{ bytes: number }>('media.preload', { sessionId: media.sessionId, positionSec: saved?.positionSec || 0 });
       return result.bytes > 0;
     },
     stopWarm: sessionId => { void pluginCommand('media.preload.cancel', { sessionId }).catch(() => {}); },
     activate: sessionId => pluginCommand('media.activity', { sessionId, playing: true }),
   }), [plugin.meta.id, plugin.revision, mediaId]);
+  const prefetch = useMemo(() => new NextEpisode(preparationTransport), [preparationTransport]);
+  /** Separate speculation for the episode the user is about to start, so opening a work preheats it. */
+  const opener = useMemo(() => new NextEpisode(preparationTransport), [preparationTransport]);
   const environmentKey = JSON.stringify(host.plugins.map(p => [p.meta.id, p.revision, p.enabled, p.endpoint?.url]));
   const preparationKey = (ep: Episode, listId: string | undefined, chosen: PlaybackSelection) => JSON.stringify([environmentKey, mediaId, listId, ep.id, chosen]);
   useEffect(() => {
@@ -96,6 +101,9 @@ export default function PluginMediaDetail({ plugin, mediaId, onBack, manage, act
     return () => { clear(); success(); failure(); window.removeEventListener('hpp.changed', clear); document.removeEventListener('visibilitychange', hidden); };
   }, [prefetch, environmentKey]);
   useEffect(() => { if (!active || !fullPlayback || detailOpen) prefetch.clear(); }, [active, fullPlayback, detailOpen, prefetch]);
+  // The opener speculation outlives the sheet: the click hands it straight to playback.
+  useEffect(() => { if (!active || media || (!detailOpen && !fullPlayback)) { opener.clear(); coldWarm.current = false; } }, [active, !!media, detailOpen, fullPlayback, opener]);
+  useEffect(() => () => opener.clear(), [opener]);
   const entry = host.library.find(e => libraryKey(e.pluginId, e.mediaId) === libraryKey(plugin.meta.id, mediaId));
   const canPlay = plugin.enabled && ["ready", "unloaded"].includes(plugin.status);
   const progress = useMemo(() => pluginProgressReporter(plugin.meta.id, mediaId, plugin.methods.includes("progress.report")), [plugin.meta.id, mediaId, plugin.revision]);
@@ -163,6 +171,8 @@ export default function PluginMediaDetail({ plugin, mediaId, onBack, manage, act
       const { serverId, ...options } = chosen;
       const prepared = async () => {
         if (reason === 'play') {
+          const opened = await opener.take(preparationKey(ep, listId, chosen));
+          if (opened) { playbackTiming(opened.sessionId, 'opened-hit', started); return opened; }
           const cached = await prefetch.take(preparationKey(ep, listId, chosen));
           if (cached) { playbackTiming(cached.sessionId, 'prepared-hit', started); return cached; }
         } else prefetch.clear();
@@ -291,6 +301,25 @@ export default function PluginMediaDetail({ plugin, mediaId, onBack, manage, act
     else { setEpisode(null); if (old) setError("无法唯一对齐季集编号，请重新选集。"); }
   };
   const resume = entry?.lastProgress;
+  // Opening a work (library entry or detail sheet) speculates on the episode the play button will start.
+  useEffect(() => {
+    if (!active || !canPlay || !detailOpen || fullPlayback) return;
+    coldWarm.current = true;
+    const list = detail?.playlists.find(p => p.id === (playlist || resume?.playlistId)) || detail?.playlists.find(p => p.id === resume?.playlistId) || detail?.playlists[0];
+    if (!list) return;
+    const wanted = resume?.episodeId || entryEpisodeId;
+    const target = (wanted ? list.episodes.find(e => e.id === wanted && !e.locked) : undefined) || list.episodes.find(e => !e.locked);
+    if (!target) return;
+    const timer = window.setTimeout(() => {
+      if (!viewActive.current || document.hidden || !coldWarm.current) return;
+      const chosen = { ...selection.current, streamIndex: 0, resolverStreamIndex: 0 };
+      const { serverId, ...options } = chosen;
+      opener.offer(preparationKey(target, list.id, chosen), { id: plugin.meta.id, ...options,
+        args: { mediaId, episodeId: target.id, playlistId: list.id, serverId, reason: 'preload' },
+      });
+    }, 500);
+    return () => window.clearTimeout(timer);
+  }, [active, canPlay, detailOpen, fullPlayback, detail, playlist, resume?.episodeId, entryEpisodeId, opener, environmentKey]);
   const cover = detail?.cover || entryItem?.cover;
   const poster = useAssetUrls(plugin.meta.id, cover ? [cover] : [])[0];
   const previousEpisode = currentList?.episodes[(currentList?.episodes.findIndex(e=>e.id===episode?.id) ?? 0)-1];

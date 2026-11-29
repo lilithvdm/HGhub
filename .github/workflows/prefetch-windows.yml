@@ -1,0 +1,68 @@
+name: Prefetch build (Windows)
+
+# 只为验证「打开作品详情即预热即将播放的那一集」这个前端补丁的 Windows 构建。
+# 独立于 release.yml：不推送 tag、不发布 Release，只上传构建产物。
+on:
+  workflow_dispatch:
+  push:
+    branches: [prefetch-on-open]
+
+permissions:
+  contents: read
+
+env:
+  CI: "true"
+
+concurrency:
+  group: prefetch-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows (setup + portable)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 版本号
+        shell: bash
+        run: |
+          V=0.0.7
+          node -e "const fs=require('fs');for(const p of ['src-tauri/tauri.conf.json','package.json']){const j=JSON.parse(fs.readFileSync(p));j.version=process.argv[1];fs.writeFileSync(p,JSON.stringify(j,null,2)+'\n')}" "$V"
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: 构建（NSIS 安装包）
+        run: pnpm tauri build --bundles nsis
+
+      - name: 收集产物（安装包 + 便携包）
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+          Copy-Item "src-tauri/target/release/bundle/nsis/*.exe" artifacts/
+          $bin = "src-tauri/target/release/huangguo-client.exe"
+          if (-not (Test-Path $bin)) {
+            $bin = (Get-ChildItem "src-tauri/target/release" -Filter *.exe | Select-Object -First 1).FullName
+          }
+          Copy-Item $bin "artifacts/HGhub.exe"
+          Compress-Archive -Path "artifacts/HGhub.exe" -DestinationPath "artifacts/HGhub_0.0.7_x64_portable.zip" -Force
+          Remove-Item "artifacts/HGhub.exe"
+          Get-ChildItem artifacts | Select-Object Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-prefetch
+          path: artifacts/*
+          if-no-files-found: error
