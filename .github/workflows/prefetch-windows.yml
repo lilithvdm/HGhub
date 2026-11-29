@@ -1,6 +1,6 @@
-name: Prefetch build (Windows)
+name: HGhub build (Windows)
 
-# 只为验证「打开作品详情即预热即将播放的那一集」这个前端补丁的 Windows 构建。
+# 构建带「打开即预热 + 下载本集」改动的 Windows 包。
 # 独立于 release.yml：不推送 tag、不发布 Release，只上传构建产物。
 on:
   workflow_dispatch:
@@ -27,7 +27,7 @@ jobs:
       - name: 版本号
         shell: bash
         run: |
-          V=0.0.7
+          V=0.0.8
           node -e "const fs=require('fs');for(const p of ['src-tauri/tauri.conf.json','package.json']){const j=JSON.parse(fs.readFileSync(p));j.version=process.argv[1];fs.writeFileSync(p,JSON.stringify(j,null,2)+'\n')}" "$V"
 
       - uses: pnpm/action-setup@v4
@@ -44,6 +44,15 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
+      - name: 前端产物占位（cargo check 需要 frontendDist 存在）
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Set-Content dist/index.html "<!doctype html><title>check</title>"
+
+      - name: 检查 Rust 编译
+        run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets
+
       - name: 构建（NSIS 安装包）
         run: pnpm tauri build --bundles nsis
 
@@ -57,12 +66,12 @@ jobs:
             $bin = (Get-ChildItem "src-tauri/target/release" -Filter *.exe | Select-Object -First 1).FullName
           }
           Copy-Item $bin "artifacts/HGhub.exe"
-          Compress-Archive -Path "artifacts/HGhub.exe" -DestinationPath "artifacts/HGhub_0.0.7_x64_portable.zip" -Force
+          Compress-Archive -Path "artifacts/HGhub.exe" -DestinationPath "artifacts/HGhub_0.0.8_x64_portable.zip" -Force
           Remove-Item "artifacts/HGhub.exe"
           Get-ChildItem artifacts | Select-Object Name, Length
 
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-prefetch
+          name: hghub-windows
           path: artifacts/*
           if-no-files-found: error

@@ -1,0 +1,281 @@
+//! 把一条已经建立好的播放会话整集下载到磁盘。
+//!
+//! 输入是宿主媒体代理改写后的播放清单（`http://127.0.0.1:<port>/hpp/<会话>/...`），
+//! 所以下载只经过本机代理：不需要插件、Cookie 或上游鉴权，也不会把上游地址暴露出去。
+//! 输出是解密后的 MPEG-TS 原始流，不转码、不重新编码，体积等于片源码率。
+
+use std::path::Path;
+
+use futures_util::StreamExt;
+use serde_json::json;
+use tokio::io::AsyncWriteExt;
+
+use crate::{native, PluginError, Result};
+
+/// 下载进度：已完成分片、总分片、累计写入字节。
+#[derive(Clone, Copy)]
+pub struct Progress {
+    pub done: usize,
+    pub total: usize,
+    pub bytes: u64,
+}
+
+/// 同时在途的分片数；与宿主媒体的传输并发上限保持一致，免得更深的排队。
+const CONCURRENCY: usize = 6;
+
+/// 最多跟随几层清单（主清单 → 变体清单）。
+const DEPTH: usize = 3;
+
+/// 把 `url` 指向的整集写入 `dest`，返回写入字节数。
+pub async fn episode(url: &str, dest: &Path, progress: &(dyn Fn(Progress) + Sync)) -> Result<u64> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+        .map_err(|_| PluginError::internal("无法创建下载客户端"))?;
+    let mut target = url.to_string();
+    let mut text = String::new();
+    for _ in 0..DEPTH {
+        text = fetch(&client, &target).await?;
+        match variant(&text) {
+            Some(next) => target = next,
+            None => break,
+        }
+    }
+    let plan = parse(&text)?;
+    let Plan {
+        segments,
+        key,
+        iv,
+        map,
+        sequence,
+    } = plan;
+    let key = match &key {
+        Some(url) => Some(fetch_bytes(&client, url).await?),
+        None => None,
+    };
+    let file = tokio::fs::File::create(dest)
+        .await
+        .map_err(|_| PluginError::new("DOWNLOAD_FAILED", "无法写入所选位置"))?;
+    let mut writer = tokio::io::BufWriter::new(file);
+    let mut bytes = 0u64;
+    if let Some(map) = &map {
+        let init = fetch_bytes(&client, map).await?;
+        write(&mut writer, &init).await?;
+        bytes += init.len() as u64;
+    }
+    let total = segments.len();
+    // 并发拉取、按顺序落盘：分片是天然的并行单位，抢的是同一条线路的等待时间。
+    let mut pending = futures_util::stream::iter(segments.into_iter().enumerate().map(|(index, segment)| {
+        let client = client.clone();
+        let key = key.clone();
+        let iv = iv.clone();
+        async move {
+            let mut data = fetch_bytes(&client, segment.as_str()).await?;
+            if let Some(key) = key {
+                let iv = iv.unwrap_or_else(|| sequence_iv(sequence + index as u64));
+                data = native::aes_transform(
+                    &json!({"mode": "cbc", "padding": "pkcs7"}),
+                    key,
+                    iv,
+                    data,
+                    Vec::new(),
+                    false,
+                )
+                .map_err(|_| PluginError::new("DOWNLOAD_FAILED", "分片解密失败"))?;
+            }
+            Ok::<_, PluginError>(data)
+        }
+    }))
+    .buffered(CONCURRENCY);
+    let mut done = 0usize;
+    while let Some(data) = pending.next().await {
+        let data = data?;
+        write(&mut writer, &data).await?;
+        bytes += data.len() as u64;
+        done += 1;
+        progress(Progress { done, total, bytes });
+    }
+    writer
+        .flush()
+        .await
+        .map_err(|_| PluginError::new("DOWNLOAD_FAILED", "写入文件失败"))?;
+    Ok(bytes)
+}
+
+async fn write(writer: &mut tokio::io::BufWriter<tokio::fs::File>, data: &[u8]) -> Result<()> {
+    writer
+        .write_all(data)
+        .await
+        .map_err(|_| PluginError::new("DOWNLOAD_FAILED", "写入文件失败"))
+}
+
+async fn fetch(client: &reqwest::Client, url: &str) -> Result<String> {
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| PluginError::new("DOWNLOAD_FAILED", "无法连接媒体代理"))?;
+    if !response.status().is_success() {
+        return Err(PluginError::new(
+            "DOWNLOAD_FAILED",
+            format!("媒体代理返回 HTTP {}", response.status().as_u16()),
+        ));
+    }
+    response
+        .text()
+        .await
+        .map_err(|_| PluginError::new("DOWNLOAD_FAILED", "播放清单读取失败"))
+}
+
+async fn fetch_bytes(client: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| PluginError::new("DOWNLOAD_FAILED", "下载中断，请重试"))?;
+    if !response.status().is_success() {
+        return Err(PluginError::new(
+            "DOWNLOAD_FAILED",
+            format!("媒体代理返回 HTTP {}", response.status().as_u16()),
+        ));
+    }
+    Ok(response
+        .bytes()
+        .await
+        .map_err(|_| PluginError::new("DOWNLOAD_FAILED", "下载中断，请重试"))?
+        .to_vec())
+}
+
+/// 主清单里第一条变体地址；播放清单没有 `#EXT-X-STREAM-INF` 时返回 `None`。
+fn variant(text: &str) -> Option<String> {
+    let mut pending = false;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with("#EXT-X-STREAM-INF") {
+            pending = true;
+        } else if pending && !line.is_empty() && !line.starts_with('#') {
+            return Some(line.to_string());
+        }
+    }
+    None
+}
+
+struct Plan {
+    segments: Vec<String>,
+    key: Option<String>,
+    iv: Option<Vec<u8>>,
+    map: Option<String>,
+    sequence: u64,
+}
+
+fn parse(text: &str) -> Result<Plan> {
+    if text.contains("#EXT-X-BYTERANGE") {
+        return Err(PluginError::new(
+            "UNSUPPORTED",
+            "该片源使用分段字节范围清单，暂不支持下载",
+        ));
+    }
+    let mut plan = Plan {
+        segments: Vec::new(),
+        key: None,
+        iv: None,
+        map: None,
+        sequence: 0,
+    };
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+            plan.sequence = value.trim().parse().unwrap_or(0);
+        } else if line.starts_with("#EXT-X-KEY:") {
+            let method = attribute(line, "METHOD").unwrap_or_default();
+            if method.eq_ignore_ascii_case("AES-128") {
+                plan.key = attribute(line, "URI");
+                plan.iv = attribute(line, "IV").and_then(|iv| hex(&iv));
+            } else if method.eq_ignore_ascii_case("NONE") {
+                plan.key = None;
+                plan.iv = None;
+            } else if !method.is_empty() {
+                return Err(PluginError::new(
+                    "UNSUPPORTED",
+                    format!("该片源使用 {method} 加密，暂不支持下载"),
+                ));
+            }
+        } else if line.starts_with("#EXT-X-MAP:") {
+            plan.map = attribute(line, "URI");
+        } else if !line.starts_with('#') {
+            plan.segments.push(line.to_string());
+        }
+    }
+    if plan.segments.is_empty() {
+        return Err(PluginError::new(
+            "UNSUPPORTED",
+            "播放清单里没有可下载的分片，请换一条线路后重试",
+        ));
+    }
+    Ok(plan)
+}
+
+/// 读取 `NAME=value` 或 `NAME="value"` 形式的清单属性。
+fn attribute(line: &str, name: &str) -> Option<String> {
+    let marker = format!("{name}=");
+    let start = line.find(&marker)? + marker.len();
+    let rest = &line[start..];
+    match rest.strip_prefix('"') {
+        Some(quoted) => quoted.find('"').map(|end| quoted[..end].to_string()),
+        None => {
+            let end = rest.find(',').unwrap_or(rest.len());
+            Some(rest[..end].trim().to_string())
+        }
+    }
+}
+
+/// `0x` 前缀的 16 字节 IV。
+fn hex(value: &str) -> Option<Vec<u8>> {
+    let digits = value.trim().trim_start_matches("0x").trim_start_matches("0X");
+    if digits.len() != 32 || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..16)
+        .map(|i| u8::from_str_radix(&digits[i * 2..i * 2 + 2], 16).ok())
+        .collect()
+}
+
+/// 清单没有显式 IV 时，HLS 规定用媒体序号作为 IV。
+fn sequence_iv(sequence: u64) -> Vec<u8> {
+    let mut iv = vec![0u8; 16];
+    iv[8..].copy_from_slice(&sequence.to_be_bytes());
+    iv
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_key_map_and_segments() {
+        let plan = parse(
+            "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:7\n#EXT-X-KEY:METHOD=AES-128,URI=\"http://local/1\",IV=0x8b6dc87e9374e63fcb0dca62c176bd16\n#EXT-X-MAP:URI=\"http://local/2\"\n#EXTINF:5,\nhttp://local/3\n#EXTINF:5,\nhttp://local/4\n#EXT-X-ENDLIST",
+        )
+        .unwrap();
+        assert_eq!(plan.sequence, 7);
+        assert_eq!(plan.key.as_deref(), Some("http://local/1"));
+        assert_eq!(plan.map.as_deref(), Some("http://local/2"));
+        assert_eq!(plan.segments.len(), 2);
+        assert_eq!(
+            plan.iv.unwrap(),
+            vec![0x8b, 0x6d, 0xc8, 0x7e, 0x93, 0x74, 0xe6, 0x3f, 0xcb, 0x0d, 0xca, 0x62, 0xc1, 0x76, 0xbd, 0x16]
+        );
+    }
+
+    #[test]
+    fn rejects_byte_range_and_picks_variant() {
+        assert!(parse("#EXTM3U\n#EXT-X-BYTERANGE:10@0\n#EXTINF:5,\na.ts").is_err());
+        assert_eq!(
+            variant("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=10\nhttp://local/1\n#EXT-X-STREAM-INF:BANDWIDTH=20\nhttp://local/3"),
+            Some("http://local/1".into())
+        );
+        assert_eq!(variant("#EXTM3U\n#EXTINF:5,\nhttp://local/1"), None);
+    }
+}

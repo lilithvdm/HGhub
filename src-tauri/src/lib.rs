@@ -81,7 +81,8 @@ pub fn run() {
             commands::set_orientation,
             commands::debug_log,
             commands::open_url,
-            commands::open_external_media
+            commands::open_external_media,
+            commands::download_episode
         ])
         .build(tauri::generate_context!())
         .expect("error while building HGhub")

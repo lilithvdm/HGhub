@@ -17,6 +17,7 @@ import SourceSwitcher from "./SourceSwitcher";
 import type { SourceStart } from "./sourceMatching";
 import ResolverChooser from "./ResolverChooser";
 import ExternalPlayback from './ExternalPlayback';
+import { downloadEpisode, downloadName } from './download';
 import { useStore } from "../store";
 import { registerBackHandler } from "../back";
 import { setMobileOrientation } from "../orientation";
@@ -45,6 +46,8 @@ export default function PluginMediaDetail({ plugin, mediaId, onBack, manage, act
   const [detailRound, setDetailRound] = useState(0);
   const [needsDetail, setNeedsDetail] = useState(!entryEpisodeId || !homePreview);
   const [episodePage, setEpisodePage] = useState(0);
+  const [download, setDownload] = useState<{ done: number; total: number; bytes: number } | null>(null);
+  const [saved, setSaved] = useState("");
   const playbackRequested = homePreview || fullPlayback;
   const leavePlayback = () => {
     if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
@@ -365,6 +368,21 @@ export default function PluginMediaDetail({ plugin, mediaId, onBack, manage, act
     finally { advancing.current = false; setBusy(false); }
   };
   const refresh = () => { const c=current.current; if(c){refreshed.current=false;attempted.current.clear();void play(c.ep,"refresh",c.playlistId);} };
+  const downloadCurrent = async () => {
+    if (!media || download) return;
+    setDownload({ done: 0, total: 0, bytes: 0 });
+    setSaved("");
+    try {
+      const result = await downloadEpisode(media.url, downloadName(detail?.title || entryItem?.title || '视频', episode?.label), progress => setDownload(progress));
+      setSaved(`已保存：${result.path}`);
+      window.setTimeout(() => setSaved(""), 8000);
+    } catch (e) {
+      const message = typeof e === 'string' ? e : pluginError(e);
+      if (message !== '已取消下载') setError(message);
+    } finally {
+      setDownload(null);
+    }
+  };
   const beginEpisode = (ep: Episode) => {
     setPlayIntent(v=>v+1);
     setFullPlayback(true); setDetailOpen(false); autoStarted.current = true;
@@ -405,9 +423,11 @@ export default function PluginMediaDetail({ plugin, mediaId, onBack, manage, act
     {active&&<MediaInteractions plugin={plugin} detail={detail}/>}<button onClick={manage}>管理此插件</button></>:<p>{error||"正在读取作品…"}</p>;
   const favoriteAction = () => { const item = detail || entryItem; if (item) void host.put(plugin.meta.id,item,{favorite:!entry?.favorite}).catch(e=>setError(pluginError(e))); };
   return <div className={`legacy-media-page ${fullPlayback ? "hg-watching" : homePreview ? "hg-discovering" : "hg-detail-entry"}`}>
+    {active && download && <div className="absolute inset-x-4 top-4 z-50 rounded-lg bg-black/80 px-4 py-2 text-sm text-white">正在下载 {download.total ? `${Math.floor(download.done * 100 / download.total)}%` : "…"} · {(download.bytes / 1048576).toFixed(1)} MB（完成前请保持播放页打开）</div>}
+    {active && saved && <div className="absolute inset-x-4 top-4 z-50 rounded-lg bg-emerald-700/90 px-4 py-2 text-sm text-white">{saved}</div>}
     {active && !busy && choices?.external && <div className="absolute inset-x-4 top-4 z-50"><ExternalPlayback key={choices.external.url} target={choices.external}/></div>}
     {playbackRequested &&
-    <PluginPlayer {...presentation} playIntent={playIntent} mode={fullPlayback ? "full" : "preview"} onOpenDetail={openDetail} media={canPlay?media:null} preparing={busy && (transitioning.current || !media)} active={active && !detailOpen && !transitioning.current} position={position.current} error={error} onRetry={refresh}
+    <PluginPlayer {...presentation} playIntent={playIntent} mode={fullPlayback ? "full" : "preview"} onOpenDetail={openDetail} media={canPlay?media:null} onDownload={media && !download ? ()=>void downloadCurrent() : undefined} preparing={busy && (transitioning.current || !media)} active={active && !detailOpen && !transitioning.current} position={position.current} error={error} onRetry={refresh}
       previousPreview={fullPlayback ? previousEpisode ? {title:previousEpisode.label || '上一集',poster} : undefined : presentation.previousPreview}
       nextPreview={fullPlayback ? nextEpisode ? {title:nextEpisode.label || '下一集',poster} : undefined : presentation.nextPreview}
       onPanelChange={panel=>{if(panel==='detail'||panel==='episodes')setNeedsDetail(true);}}
