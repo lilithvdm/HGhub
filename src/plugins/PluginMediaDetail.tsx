@@ -48,6 +48,8 @@ export default function PluginMediaDetail({ plugin, mediaId, onBack, manage, act
   const [episodePage, setEpisodePage] = useState(0);
   const [download, setDownload] = useState<{ done: number; total: number; bytes: number } | null>(null);
   const [saved, setSaved] = useState("");
+  const downloadSpeed = useRef(0);
+  const downloadSample = useRef({ bytes: 0, at: 0 });
   const playbackRequested = homePreview || fullPlayback;
   const leavePlayback = () => {
     if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
@@ -372,8 +374,20 @@ export default function PluginMediaDetail({ plugin, mediaId, onBack, manage, act
     if (!media || download) return;
     setDownload({ done: 0, total: 0, bytes: 0 });
     setSaved("");
+    downloadSpeed.current = 0;
+    downloadSample.current = { bytes: 0, at: Date.now() };
     try {
-      const result = await downloadEpisode(media.url, downloadName(detail?.title || entryItem?.title || '视频', episode?.label), progress => setDownload(progress));
+      const result = await downloadEpisode(media.url, downloadName(detail?.title || entryItem?.title || '视频', episode?.label), progress => {
+        const now = Date.now();
+        const sample = downloadSample.current;
+        const elapsed = now - sample.at;
+        if (elapsed >= 400) {
+          const delta = progress.bytes - sample.bytes;
+          if (delta >= 0) downloadSpeed.current = delta / (elapsed / 1000);
+          downloadSample.current = { bytes: progress.bytes, at: now };
+        }
+        setDownload(progress);
+      });
       setSaved(`已保存：${result.path}`);
       window.setTimeout(() => setSaved(""), 8000);
     } catch (e) {
@@ -423,7 +437,7 @@ export default function PluginMediaDetail({ plugin, mediaId, onBack, manage, act
     {active&&<MediaInteractions plugin={plugin} detail={detail}/>}<button onClick={manage}>管理此插件</button></>:<p>{error||"正在读取作品…"}</p>;
   const favoriteAction = () => { const item = detail || entryItem; if (item) void host.put(plugin.meta.id,item,{favorite:!entry?.favorite}).catch(e=>setError(pluginError(e))); };
   return <div className={`legacy-media-page ${fullPlayback ? "hg-watching" : homePreview ? "hg-discovering" : "hg-detail-entry"}`}>
-    {active && download && <div className="absolute inset-x-4 top-4 z-50 rounded-lg bg-black/80 px-4 py-2 text-sm text-white">正在下载 {download.total ? `${Math.floor(download.done * 100 / download.total)}%` : "…"} · {(download.bytes / 1048576).toFixed(1)} MB（完成前请保持播放页打开）</div>}
+    {active && download && <div className="absolute inset-x-4 top-4 z-50 rounded-lg bg-black/80 px-4 py-2 text-sm text-white">{download.total === 0 ? "正在准备下载…（正在拉取首个分片）" : `正在下载 ${(download.done * 100 / download.total).toFixed(1)}% · ${(download.bytes / 1048576).toFixed(1)} MB · ${download.done}/${download.total} 段${downloadSpeed.current > 0 ? ` · ${(downloadSpeed.current / 1048576).toFixed(2)} MB/s` : ""}`}（完成前请保持播放页打开）</div>}
     {active && saved && <div className="absolute inset-x-4 top-4 z-50 rounded-lg bg-emerald-700/90 px-4 py-2 text-sm text-white">{saved}</div>}
     {active && !busy && choices?.external && <div className="absolute inset-x-4 top-4 z-50"><ExternalPlayback key={choices.external.url} target={choices.external}/></div>}
     {playbackRequested &&

@@ -5,6 +5,9 @@
 //! 输出是解密后的 MPEG-TS 原始流，不转码、不重新编码，体积等于片源码率。
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use serde_json::json;
@@ -59,10 +62,15 @@ pub async fn episode(url: &str, dest: &Path, progress: &(dyn Fn(Progress) + Sync
         .map_err(|_| PluginError::new("DOWNLOAD_FAILED", "无法写入所选位置"))?;
     let mut writer = tokio::io::BufWriter::new(file);
     let mut bytes = 0u64;
+    // 进度按字节上报：一次分片要几秒到几十秒，只在分片完成时回调会让界面长时间停在 0%。
+    let received = Arc::new(AtomicU64::new(0));
+    let finished = Arc::new(AtomicUsize::new(0));
+    let last_emit = Arc::new(Mutex::new(Instant::now() - Duration::from_millis(250)));
     if let Some(map) = &map {
         let init = fetch_bytes(&client, map).await?;
         write(&mut writer, &init).await?;
         bytes += init.len() as u64;
+        received.fetch_add(init.len() as u64, Ordering::Relaxed);
     }
     let total = segments.len();
     // 并发拉取、按顺序落盘：分片是天然的并行单位，抢的是同一条线路的等待时间。
@@ -70,8 +78,28 @@ pub async fn episode(url: &str, dest: &Path, progress: &(dyn Fn(Progress) + Sync
         let client = client.clone();
         let key = key.clone();
         let iv = iv.clone();
+        let received = received.clone();
+        let finished = finished.clone();
+        let last_emit = last_emit.clone();
         async move {
-            let mut data = fetch_bytes(&client, segment.as_str()).await?;
+            let mut data = fetch_stream(&client, segment.as_str(), |chunk| {
+                let now = received.fetch_add(chunk as u64, Ordering::Relaxed) + chunk as u64;
+                let mut guard = match last_emit.lock() {
+                    Ok(guard) => guard,
+                    Err(_) => return,
+                };
+                if guard.elapsed() < Duration::from_millis(200) {
+                    return;
+                }
+                *guard = Instant::now();
+                drop(guard);
+                progress(Progress {
+                    done: finished.load(Ordering::Relaxed),
+                    total,
+                    bytes: now,
+                });
+            })
+            .await?;
             if let Some(key) = key {
                 let iv = iv.unwrap_or_else(|| sequence_iv(sequence + index as u64));
                 data = native::aes_transform(
@@ -94,7 +122,12 @@ pub async fn episode(url: &str, dest: &Path, progress: &(dyn Fn(Progress) + Sync
         write(&mut writer, &data).await?;
         bytes += data.len() as u64;
         done += 1;
-        progress(Progress { done, total, bytes });
+        finished.store(done, Ordering::Relaxed);
+        progress(Progress {
+            done,
+            total,
+            bytes: received.load(Ordering::Relaxed).max(bytes),
+        });
     }
     writer
         .flush()
@@ -145,6 +178,33 @@ async fn fetch_bytes(client: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
         .await
         .map_err(|_| PluginError::new("DOWNLOAD_FAILED", "下载中断，请重试"))?
         .to_vec())
+}
+
+/// 与 `fetch_bytes` 相同，但边收边报字节数，让进度条在分片下载途中也能动。
+async fn fetch_stream(
+    client: &reqwest::Client,
+    url: &str,
+    mut on_chunk: impl FnMut(usize),
+) -> Result<Vec<u8>> {
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| PluginError::new("DOWNLOAD_FAILED", "下载中断，请重试"))?;
+    if !response.status().is_success() {
+        return Err(PluginError::new(
+            "DOWNLOAD_FAILED",
+            format!("媒体代理返回 HTTP {}", response.status().as_u16()),
+        ));
+    }
+    let mut data = Vec::with_capacity(1 << 20);
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| PluginError::new("DOWNLOAD_FAILED", "下载中断，请重试"))?;
+        on_chunk(chunk.len());
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
 }
 
 /// 主清单里第一条变体地址；播放清单没有 `#EXT-X-STREAM-INF` 时返回 `None`。

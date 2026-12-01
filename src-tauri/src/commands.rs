@@ -58,23 +58,19 @@ pub async fn download_episode(
     if !(url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:")) {
         return Err("下载地址无效".into());
     }
-    let picked = {
-        let app = app.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            app.dialog()
-                .file()
-                .set_file_name(name.as_str())
-                .add_filter("MPEG-TS 视频", &["ts"])
-                .blocking_save_file()
-                .map(|file| file.to_string())
-        })
-        .await
-        .map_err(|_| "无法打开保存对话框".to_string())?
-    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_file_name(name.as_str())
+        .add_filter("MPEG-TS 视频", &["ts"])
+        .save_file(move |picked| {
+            let _ = tx.send(picked);
+        });
+    let picked = rx.await.map_err(|_| "保存对话框已关闭".to_string())?;
     let Some(picked) = picked else {
         return Err("已取消下载".into());
     };
-    let path = std::path::PathBuf::from(picked);
+    let path = std::path::PathBuf::from(picked.to_string());
     let events = app.clone();
     let result = hghub_hpp::media::download::episode(&url, &path, &move |progress| {
         let _ = events.emit(
