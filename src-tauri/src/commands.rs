@@ -70,13 +70,20 @@ pub async fn download_episode(
         }
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
-    app.dialog()
+    let mut dialog = app
+        .dialog()
         .file()
         .set_file_name(name.as_str())
-        .add_filter("MPEG-TS 视频", &["ts"])
-        .save_file(move |picked| {
-            let _ = tx.send(picked);
-        });
+        .add_filter("MPEG-TS 视频", &["ts"]);
+    if let Some(window) = &window {
+        // 不给对话框指定父窗口时它是个无主窗口：会被播放器压在后面，甚至缩进任务栏，
+        // 用户只看到「正在准备下载」却找不到要填写保存位置的那个窗口。
+        let _ = window.set_focus();
+        dialog = dialog.set_parent(window);
+    }
+    dialog.save_file(move |picked| {
+        let _ = tx.send(picked);
+    });
     let picked = rx.await.map_err(|_| "保存对话框已关闭".to_string())?;
     if pinned {
         if let Some(window) = &window {
