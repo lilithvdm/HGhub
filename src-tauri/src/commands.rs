@@ -58,6 +58,17 @@ pub async fn download_episode(
     if !(url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:")) {
         return Err("下载地址无效".into());
     }
+    // 播放页可能开着「窗口置顶」，系统保存对话框会被压在它后面，看起来像没反应。
+    let window = app.get_webview_window("main");
+    let pinned = window
+        .as_ref()
+        .and_then(|window| window.is_always_on_top().ok())
+        .unwrap_or(false);
+    if pinned {
+        if let Some(window) = &window {
+            let _ = window.set_always_on_top(false);
+        }
+    }
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
@@ -67,6 +78,11 @@ pub async fn download_episode(
             let _ = tx.send(picked);
         });
     let picked = rx.await.map_err(|_| "保存对话框已关闭".to_string())?;
+    if pinned {
+        if let Some(window) = &window {
+            let _ = window.set_always_on_top(true);
+        }
+    }
     let Some(picked) = picked else {
         return Err("已取消下载".into());
     };
