@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 export type DownloadProgress = { done: number; total: number; bytes: number };
 export type DownloadResult = { path: string; bytes: number };
 
-/** 把当前这一集下载成 MPEG-TS：保存位置由主进程弹窗决定，进度经事件回传。 */
+/** 把当前这一集下载成 MPEG-TS：落点由主进程决定（视频\HGhub），进度经事件回传。 */
 export async function downloadEpisode(
   url: string,
   name: string,
@@ -18,6 +18,11 @@ export async function downloadEpisode(
   } finally {
     stop?.();
   }
+}
+
+/** 在资源管理器里定位刚下好的文件。 */
+export async function revealDownload(path: string): Promise<void> {
+  await invoke("reveal_download", { path });
 }
 
 /** 保存对话框里的建议文件名：去掉路径分隔符与系统保留字符。 */

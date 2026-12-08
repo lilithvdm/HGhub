@@ -1,6 +1,5 @@
 use serde_json::{json, Value};
 use tauri::{Emitter, Manager};
-use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
 #[cfg(target_os = "android")]
@@ -47,7 +46,12 @@ pub fn open_external_media(app: tauri::AppHandle, url: String) -> Result<(), Str
     app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
 }
 
-/// 把当前这一集下载成 MPEG-TS：只接受本机媒体代理地址，保存位置由用户当场挑选。
+/// 把当前这一集下载成 MPEG-TS：只接受本机媒体代理地址。
+///
+/// 不再弹系统保存对话框：那个对话框在播放器上时有时无（无主窗口会被压在后面，
+/// 指定父窗口后又会被系统立刻关掉），用户只会看到「正在准备下载」永远不动。
+/// 现在直接存到「视频\HGhub」下，界面上显示完整路径并能一键打开所在文件夹，
+/// 想换位置下载完自己挪走即可——路径是可见的，不是隐形的。
 #[tauri::command]
 pub async fn download_episode(
     app: tauri::AppHandle,
@@ -58,42 +62,7 @@ pub async fn download_episode(
     if !(url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:")) {
         return Err("下载地址无效".into());
     }
-    // 播放页可能开着「窗口置顶」，系统保存对话框会被压在它后面，看起来像没反应。
-    let window = app.get_webview_window("main");
-    let pinned = window
-        .as_ref()
-        .and_then(|window| window.is_always_on_top().ok())
-        .unwrap_or(false);
-    if pinned {
-        if let Some(window) = &window {
-            let _ = window.set_always_on_top(false);
-        }
-    }
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let mut dialog = app
-        .dialog()
-        .file()
-        .set_file_name(name.as_str())
-        .add_filter("MPEG-TS 视频", &["ts"]);
-    if let Some(window) = &window {
-        // 不给对话框指定父窗口时它是个无主窗口：会被播放器压在后面，甚至缩进任务栏，
-        // 用户只看到「正在准备下载」却找不到要填写保存位置的那个窗口。
-        let _ = window.set_focus();
-        dialog = dialog.set_parent(window);
-    }
-    dialog.save_file(move |picked| {
-        let _ = tx.send(picked);
-    });
-    let picked = rx.await.map_err(|_| "保存对话框已关闭".to_string())?;
-    if pinned {
-        if let Some(window) = &window {
-            let _ = window.set_always_on_top(true);
-        }
-    }
-    let Some(picked) = picked else {
-        return Err("已取消下载".into());
-    };
-    let path = std::path::PathBuf::from(picked.to_string());
+    let path = download_path(&app, &name)?;
     let events = app.clone();
     let result = hghub_hpp::media::download::episode(&url, &path, &move |progress| {
         let _ = events.emit(
@@ -109,4 +78,43 @@ pub async fn download_episode(
             Err(error.message)
         }
     }
+}
+
+/// 下载落点：`<视频目录>\HGhub\<名字>.ts`，重名时加序号，不覆盖已有文件。
+fn download_path(app: &tauri::AppHandle, name: &str) -> Result<std::path::PathBuf, String> {
+    let base = app
+        .path()
+        .video_dir()
+        .or_else(|_| app.path().home_dir())
+        .map_err(|e| e.to_string())?
+        .join("HGhub");
+    std::fs::create_dir_all(&base).map_err(|e| format!("无法创建下载目录：{e}"))?;
+    let safe: String = name
+        .chars()
+        .map(|c| if "\\/:*?\"<>|".contains(c) { ' ' } else { c })
+        .collect();
+    let stem = std::path::Path::new(safe.trim())
+        .file_stem()
+        .map(|s| s.to_string_lossy().trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "视频".into());
+    let mut target = base.join(format!("{stem}.ts"));
+    let mut n = 2;
+    while target.exists() {
+        target = base.join(format!("{stem} ({n}).ts"));
+        n += 1;
+    }
+    Ok(target)
+}
+
+/// 在资源管理器里定位下载好的文件。
+#[tauri::command]
+pub fn reveal_download(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    let target = std::path::PathBuf::from(&path);
+    if !target.exists() {
+        return Err("文件不存在或已被移动".into());
+    }
+    app.opener()
+        .reveal_item_in_dir(&target)
+        .map_err(|e| e.to_string())
 }

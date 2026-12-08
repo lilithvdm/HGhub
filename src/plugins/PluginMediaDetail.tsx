@@ -17,7 +17,7 @@ import SourceSwitcher from "./SourceSwitcher";
 import type { SourceStart } from "./sourceMatching";
 import ResolverChooser from "./ResolverChooser";
 import ExternalPlayback from './ExternalPlayback';
-import { downloadEpisode, downloadName } from './download';
+import { downloadEpisode, downloadName, revealDownload } from './download';
 import { useStore } from "../store";
 import { registerBackHandler } from "../back";
 import { setMobileOrientation } from "../orientation";
@@ -48,6 +48,7 @@ export default function PluginMediaDetail({ plugin, mediaId, onBack, manage, act
   const [episodePage, setEpisodePage] = useState(0);
   const [download, setDownload] = useState<{ done: number; total: number; bytes: number } | null>(null);
   const [saved, setSaved] = useState("");
+  const [savedPath, setSavedPath] = useState("");
   const downloadSpeed = useRef(0);
   const downloadSample = useRef({ bytes: 0, at: 0 });
   const playbackRequested = homePreview || fullPlayback;
@@ -388,11 +389,11 @@ export default function PluginMediaDetail({ plugin, mediaId, onBack, manage, act
         }
         setDownload(progress);
       });
+      setSavedPath(result.path);
       setSaved(`已保存：${result.path}`);
-      window.setTimeout(() => setSaved(""), 8000);
+      window.setTimeout(() => setSaved(""), 15000);
     } catch (e) {
-      const message = typeof e === 'string' ? e : pluginError(e);
-      if (message !== '已取消下载') setError(message);
+      setError(typeof e === 'string' ? e : pluginError(e));
     } finally {
       setDownload(null);
     }
@@ -437,11 +438,11 @@ export default function PluginMediaDetail({ plugin, mediaId, onBack, manage, act
     {active&&<MediaInteractions plugin={plugin} detail={detail}/>}<button onClick={manage}>管理此插件</button></>:<p>{error||"正在读取作品…"}</p>;
   const favoriteAction = () => { const item = detail || entryItem; if (item) void host.put(plugin.meta.id,item,{favorite:!entry?.favorite}).catch(e=>setError(pluginError(e))); };
   return <div className={`legacy-media-page ${fullPlayback ? "hg-watching" : homePreview ? "hg-discovering" : "hg-detail-entry"}`}>
-    {active && download && <div className="absolute inset-x-4 top-4 z-50 rounded-lg bg-black/80 px-4 py-2 text-sm text-white">{download.total === 0 ? "正在准备下载…（在弹出的窗口里选保存位置，随后开始拉取分片）" : `正在下载 ${(download.done * 100 / download.total).toFixed(1)}% · ${(download.bytes / 1048576).toFixed(1)} MB · ${download.done}/${download.total} 段${downloadSpeed.current > 0 ? ` · ${(downloadSpeed.current / 1048576).toFixed(2)} MB/s` : ""}`}（完成前请保持播放页打开）</div>}
-    {active && saved && <div className="absolute inset-x-4 top-4 z-50 rounded-lg bg-emerald-700/90 px-4 py-2 text-sm text-white">{saved}</div>}
+    {active && download && <div className="absolute inset-x-4 top-4 z-50 rounded-lg bg-black/80 px-4 py-2 text-sm text-white">{download.total === 0 ? "正在获取分片清单…" : `正在下载 ${(download.done * 100 / download.total).toFixed(1)}% · ${(download.bytes / 1048576).toFixed(1)} MB · ${download.done}/${download.total} 段${downloadSpeed.current > 0 ? ` · ${(downloadSpeed.current / 1048576).toFixed(2)} MB/s` : ""}`}（完成前请保持播放页打开）</div>}
+    {active && saved && <div className="absolute inset-x-4 top-4 z-50 flex items-center gap-3 rounded-lg bg-emerald-700/90 px-4 py-2 text-sm text-white"><span className="min-w-0 truncate">{saved}</span><button className="shrink-0 rounded bg-white/20 px-2 py-1" onClick={()=>void revealDownload(savedPath).catch(e=>setError(pluginError(e)))}>打开文件夹</button></div>}
     {active && !busy && choices?.external && <div className="absolute inset-x-4 top-4 z-50"><ExternalPlayback key={choices.external.url} target={choices.external}/></div>}
     {playbackRequested &&
-    <PluginPlayer {...presentation} playIntent={playIntent} mode={fullPlayback ? "full" : "preview"} onOpenDetail={openDetail} media={canPlay?media:null} onDownload={media && !download ? ()=>void downloadCurrent() : undefined} preparing={busy && (transitioning.current || !media)} active={active && !detailOpen && !transitioning.current} position={position.current} error={error} onRetry={refresh}
+    <PluginPlayer {...presentation} playIntent={playIntent} mode={fullPlayback ? "full" : "preview"} onOpenDetail={openDetail} media={canPlay?media:null} onDownload={media && !download ? ()=>void downloadCurrent() : undefined} downloading={!!download && !saved} preparing={busy && (transitioning.current || !media)} active={active && !detailOpen && !transitioning.current} position={position.current} error={error} onRetry={refresh}
       previousPreview={fullPlayback ? previousEpisode ? {title:previousEpisode.label || '上一集',poster} : undefined : presentation.previousPreview}
       nextPreview={fullPlayback ? nextEpisode ? {title:nextEpisode.label || '下一集',poster} : undefined : presentation.nextPreview}
       onPanelChange={panel=>{if(panel==='detail'||panel==='episodes')setNeedsDetail(true);}}
