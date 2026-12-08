@@ -80,14 +80,21 @@ pub async fn download_episode(
     }
 }
 
-/// 下载落点：`<视频目录>\HGhub\<名字>.ts`，重名时加序号，不覆盖已有文件。
+/// 下载落点：`F:\GAME&PIC\VIDEO\HGHUB\<名字>.ts`（这机器上片库的习惯目录）；
+/// 换台机器或没挂 F 盘时退回系统「视频」目录下的 HGhub。重名时加序号，不覆盖已有文件。
+const PREFERRED_ROOT: &str = r"F:\GAME&PIC\VIDEO\HGHUB";
+
 fn download_path(app: &tauri::AppHandle, name: &str) -> Result<std::path::PathBuf, String> {
-    let base = app
-        .path()
-        .video_dir()
-        .or_else(|_| app.path().home_dir())
-        .map_err(|e| e.to_string())?
-        .join("HGhub");
+    let preferred = std::path::PathBuf::from(PREFERRED_ROOT);
+    let base = if std::fs::create_dir_all(&preferred).is_ok() && preferred.is_dir() {
+        preferred
+    } else {
+        app.path()
+            .video_dir()
+            .or_else(|_| app.path().home_dir())
+            .map_err(|e| e.to_string())?
+            .join("HGhub")
+    };
     std::fs::create_dir_all(&base).map_err(|e| format!("无法创建下载目录：{e}"))?;
     let safe: String = name
         .chars()
