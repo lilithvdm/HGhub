@@ -26,9 +26,11 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// 同时在途的上游传输数。实测每一条隧道连接只跑 50–85 KB/s（对端按连接限速），
+/// 所以总吞吐≈并发数×单连接速度：6 条就卡在 ~0.3 MB/s，24 条才能吃满线路。
 const MAX_RESOURCE: usize = 8 * 1024 * 1024;
 static MEDIA_TRANSFERS: once_cell::sync::Lazy<Arc<tokio::sync::Semaphore>> =
-    once_cell::sync::Lazy::new(|| Arc::new(tokio::sync::Semaphore::new(6)));
+    once_cell::sync::Lazy::new(|| Arc::new(tokio::sync::Semaphore::new(24)));
 static IMAGE_TRANSFERS: once_cell::sync::Lazy<Arc<tokio::sync::Semaphore>> =
     once_cell::sync::Lazy::new(|| Arc::new(tokio::sync::Semaphore::new(2)));
 pub mod download;

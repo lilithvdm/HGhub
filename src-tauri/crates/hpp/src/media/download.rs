@@ -23,8 +23,9 @@ pub struct Progress {
     pub bytes: u64,
 }
 
-/// 同时在途的分片数；与宿主媒体的传输并发上限保持一致，免得更深的排队。
-const CONCURRENCY: usize = 6;
+/// 同时在途的分片数。线路按连接限速（实测单条约 50–85 KB/s），分片之间没有依赖，
+/// 所以这里开得比播放请求宽：16 路能把 0.2 MB/s 拉到 1 MB/s 量级。
+const CONCURRENCY: usize = 16;
 
 /// 最多跟随几层清单（主清单 → 变体清单）。
 const DEPTH: usize = 3;
