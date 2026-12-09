@@ -73,10 +73,8 @@ pub async fn download_episode(
     .await;
     match result {
         Ok(bytes) => Ok(json!({"path": path.to_string_lossy(), "bytes": bytes})),
-        Err(error) => {
-            let _ = std::fs::remove_file(&path);
-            Err(error.message)
-        }
+        // 失败不再删半成品：`.part` + `.part.json` 留在落点，再点一次「下载本集」会从断点续传。
+        Err(error) => Err(format!("{}（已保留进度，再点一次可续传）", error.message)),
     }
 }
 
@@ -105,6 +103,8 @@ fn download_path(app: &tauri::AppHandle, name: &str) -> Result<std::path::PathBu
         .map(|s| s.to_string_lossy().trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "视频".into());
+    // 半成品叫 `<名字>.ts.part`，完成时才改成 `.ts`；所以只要没有完成的同名文件，
+    // 这里就会给出同一个名字，再点一次「下载本集」自然续传。
     let mut target = base.join(format!("{stem}.ts"));
     let mut n = 2;
     while target.exists() {

@@ -30,6 +30,13 @@ const CONCURRENCY: usize = 16;
 /// 最多跟随几层清单（主清单 → 变体清单）。
 const DEPTH: usize = 3;
 
+/// 单个分片/清单请求最多试几次。这条线路会周期性掉包，一次失败就丢弃整集太亏；
+/// 失败后仍保留 `.part` 半成品，用户再点一次「下载本集」会从断点接着写。
+const ATTEMPTS: usize = 4;
+
+/// 重试退避的基数（第 n 次等 n×500ms）。
+const RETRY_DELAY: Duration = Duration::from_millis(500);
+
 /// 把 `url` 指向的整集写入 `dest`，返回写入字节数。
 pub async fn episode(url: &str, dest: &Path, progress: &(dyn Fn(Progress) + Sync)) -> Result<u64> {
     let client = reqwest::Client::builder()
@@ -40,7 +47,7 @@ pub async fn episode(url: &str, dest: &Path, progress: &(dyn Fn(Progress) + Sync
     let mut target = url.to_string();
     let mut text = String::new();
     for _ in 0..DEPTH {
-        text = fetch(&client, &target).await?;
+        text = fetch_retry(&client, &target).await?;
         match variant(&text) {
             Some(next) => target = next,
             None => break,
@@ -55,27 +62,43 @@ pub async fn episode(url: &str, dest: &Path, progress: &(dyn Fn(Progress) + Sync
         sequence,
     } = plan;
     let key = match &key {
-        Some(url) => Some(fetch_bytes(&client, url).await?),
+        Some(url) => Some(fetch_bytes_retry(&client, url).await?),
         None => None,
     };
-    let file = tokio::fs::File::create(dest)
-        .await
-        .map_err(|_| PluginError::new("DOWNLOAD_FAILED", "无法写入所选位置"))?;
+    let total = segments.len();
+    // 断在半路时留下的半成品：接着写，不从头再来（线路会掉，重下几百 MB 太贵）。
+    let part = std::path::PathBuf::from(format!("{}.part", dest.display()));
+    let sidecar = std::path::PathBuf::from(format!("{}.part.json", dest.display()));
+    let (done0, bytes0) = match resume_point(&sidecar, &part, total).await {
+        Some(point) => point,
+        None => {
+            let _ = tokio::fs::remove_file(&part).await;
+            let _ = tokio::fs::remove_file(&sidecar).await;
+            (0, 0)
+        }
+    };
+    let file = if done0 > 0 {
+        tokio::fs::OpenOptions::new().append(true).open(&part).await
+    } else {
+        tokio::fs::File::create(&part).await
+    }
+    .map_err(|_| PluginError::new("DOWNLOAD_FAILED", "无法写入所选位置"))?;
     let mut writer = tokio::io::BufWriter::new(file);
-    let mut bytes = 0u64;
+    let mut bytes = bytes0;
     // 进度按字节上报：一次分片要几秒到几十秒，只在分片完成时回调会让界面长时间停在 0%。
-    let received = Arc::new(AtomicU64::new(0));
-    let finished = Arc::new(AtomicUsize::new(0));
+    let received = Arc::new(AtomicU64::new(bytes0));
+    let finished = Arc::new(AtomicUsize::new(done0));
     let last_emit = Arc::new(Mutex::new(Instant::now() - Duration::from_millis(250)));
     if let Some(map) = &map {
-        let init = fetch_bytes(&client, map).await?;
-        write(&mut writer, &init).await?;
-        bytes += init.len() as u64;
-        received.fetch_add(init.len() as u64, Ordering::Relaxed);
+        if done0 == 0 {
+            let init = fetch_bytes_retry(&client, map).await?;
+            write(&mut writer, &init).await?;
+            bytes += init.len() as u64;
+            received.fetch_add(init.len() as u64, Ordering::Relaxed);
+        }
     }
-    let total = segments.len();
     // 并发拉取、按顺序落盘：分片是天然的并行单位，抢的是同一条线路的等待时间。
-    let mut pending = futures_util::stream::iter(segments.into_iter().enumerate().map(|(index, segment)| {
+    let mut pending = futures_util::stream::iter(segments.into_iter().enumerate().skip(done0).map(|(index, segment)| {
         let client = client.clone();
         let key = key.clone();
         let iv = iv.clone();
@@ -83,24 +106,45 @@ pub async fn episode(url: &str, dest: &Path, progress: &(dyn Fn(Progress) + Sync
         let finished = finished.clone();
         let last_emit = last_emit.clone();
         async move {
-            let mut data = fetch_stream(&client, segment.as_str(), |chunk| {
-                let now = received.fetch_add(chunk as u64, Ordering::Relaxed) + chunk as u64;
-                let mut guard = match last_emit.lock() {
-                    Ok(guard) => guard,
-                    Err(_) => return,
-                };
-                if guard.elapsed() < Duration::from_millis(200) {
-                    return;
+            let mut attempt = 0usize;
+            let mut data = loop {
+                let attempt_bytes = Arc::new(AtomicU64::new(0));
+                let counter = attempt_bytes.clone();
+                let tick = received.clone();
+                let emit = last_emit.clone();
+                let counter_done = finished.clone();
+                let fetched = fetch_stream(&client, segment.as_str(), move |chunk| {
+                    counter.fetch_add(chunk as u64, Ordering::Relaxed);
+                    let now = tick.fetch_add(chunk as u64, Ordering::Relaxed) + chunk as u64;
+                    let mut guard = match emit.lock() {
+                        Ok(guard) => guard,
+                        Err(_) => return,
+                    };
+                    if guard.elapsed() < Duration::from_millis(200) {
+                        return;
+                    }
+                    *guard = Instant::now();
+                    drop(guard);
+                    progress(Progress {
+                        done: counter_done.load(Ordering::Relaxed),
+                        total,
+                        bytes: now,
+                    });
+                })
+                .await;
+                match fetched {
+                    Ok(value) => break value,
+                    Err(error) => {
+                        // 这一次白跑的部分从进度里扣回去，界面不会因为重试虚高。
+                        received.fetch_sub(attempt_bytes.load(Ordering::Relaxed), Ordering::Relaxed);
+                        attempt += 1;
+                        if attempt >= ATTEMPTS {
+                            return Err(error);
+                        }
+                        tokio::time::sleep(RETRY_DELAY * attempt as u32).await;
+                    }
                 }
-                *guard = Instant::now();
-                drop(guard);
-                progress(Progress {
-                    done: finished.load(Ordering::Relaxed),
-                    total,
-                    bytes: now,
-                });
-            })
-            .await?;
+            };
             if let Some(key) = key {
                 let iv = iv.unwrap_or_else(|| sequence_iv(sequence + index as u64));
                 data = native::aes_transform(
@@ -117,13 +161,14 @@ pub async fn episode(url: &str, dest: &Path, progress: &(dyn Fn(Progress) + Sync
         }
     }))
     .buffered(CONCURRENCY);
-    let mut done = 0usize;
+    let mut done = done0;
     while let Some(data) = pending.next().await {
         let data = data?;
         write(&mut writer, &data).await?;
         bytes += data.len() as u64;
         done += 1;
         finished.store(done, Ordering::Relaxed);
+        let _ = tokio::fs::write(&sidecar, json!({"done": done, "bytes": bytes}).to_string()).await;
         progress(Progress {
             done,
             total,
@@ -134,7 +179,57 @@ pub async fn episode(url: &str, dest: &Path, progress: &(dyn Fn(Progress) + Sync
         .flush()
         .await
         .map_err(|_| PluginError::new("DOWNLOAD_FAILED", "写入文件失败"))?;
+    drop(writer);
+    tokio::fs::rename(&part, dest)
+        .await
+        .map_err(|_| PluginError::new("DOWNLOAD_FAILED", "无法保存文件"))?;
+    let _ = tokio::fs::remove_file(&sidecar).await;
     Ok(bytes)
+}
+
+/// 上次中断留下的 `.part` 与计数文件还能接上时，返回（已完成分片, 已写字节）。
+async fn resume_point(sidecar: &Path, part: &Path, total: usize) -> Option<(usize, u64)> {
+    let text = tokio::fs::read_to_string(sidecar).await.ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let done = value.get("done")?.as_u64()? as usize;
+    let bytes = value.get("bytes")?.as_u64()?;
+    let len = tokio::fs::metadata(part).await.ok()?.len();
+    if done == 0 || done > total || len != bytes {
+        return None;
+    }
+    Some((done, bytes))
+}
+
+async fn fetch_retry(client: &reqwest::Client, url: &str) -> Result<String> {
+    let mut attempt = 0usize;
+    loop {
+        match fetch(client, url).await {
+            Ok(text) => return Ok(text),
+            Err(error) => {
+                attempt += 1;
+                if attempt >= ATTEMPTS {
+                    return Err(error);
+                }
+                tokio::time::sleep(RETRY_DELAY * attempt as u32).await;
+            }
+        }
+    }
+}
+
+async fn fetch_bytes_retry(client: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
+    let mut attempt = 0usize;
+    loop {
+        match fetch_bytes(client, url).await {
+            Ok(data) => return Ok(data),
+            Err(error) => {
+                attempt += 1;
+                if attempt >= ATTEMPTS {
+                    return Err(error);
+                }
+                tokio::time::sleep(RETRY_DELAY * attempt as u32).await;
+            }
+        }
+    }
 }
 
 async fn write(writer: &mut tokio::io::BufWriter<tokio::fs::File>, data: &[u8]) -> Result<()> {

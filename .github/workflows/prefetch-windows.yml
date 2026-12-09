@@ -27,7 +27,7 @@ jobs:
       - name: 版本号
         shell: bash
         run: |
-          V=0.0.13
+          V=0.0.14
           node -e "const fs=require('fs');for(const p of ['src-tauri/tauri.conf.json','package.json']){const j=JSON.parse(fs.readFileSync(p));j.version=process.argv[1];fs.writeFileSync(p,JSON.stringify(j,null,2)+'\n')}" "$V"
 
       - uses: pnpm/action-setup@v4
@@ -66,7 +66,7 @@ jobs:
             $bin = (Get-ChildItem "src-tauri/target/release" -Filter *.exe | Select-Object -First 1).FullName
           }
           Copy-Item $bin "artifacts/HGhub.exe"
-          Compress-Archive -Path "artifacts/HGhub.exe" -DestinationPath "artifacts/HGhub_0.0.13_x64_portable.zip" -Force
+          Compress-Archive -Path "artifacts/HGhub.exe" -DestinationPath "artifacts/HGhub_0.0.14_x64_portable.zip" -Force
           Remove-Item "artifacts/HGhub.exe"
           Get-ChildItem artifacts | Select-Object Name, Length
 
