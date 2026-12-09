@@ -214,7 +214,71 @@ fn platform_proxy() -> Option<String> {
     None
 }
 
-#[cfg(not(any(target_os = "android", target_os = "linux")))]
+#[cfg(windows)]
+fn platform_proxy() -> Option<String> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static CACHE: Lazy<Mutex<Option<(Instant, Option<String>)>>> = Lazy::new(|| Mutex::new(None));
+    if let Ok(guard) = CACHE.lock() {
+        if let Some((at, value)) = guard.as_ref() {
+            if at.elapsed() < Duration::from_secs(30) {
+                return value.clone();
+            }
+        }
+    }
+    let value = wininet_proxy();
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((Instant::now(), value.clone()));
+    }
+    value
+}
+
+/// The fixed proxy from Settings > Network > Proxy. reqwest does not consult it
+/// on Windows, so without this every request went direct even with a system
+/// proxy configured — the browser was fast while the app crawled.
+#[cfg(windows)]
+fn wininet_proxy() -> Option<String> {
+    let out = std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (mut enabled, mut server) = (false, String::new());
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with("ProxyEnable") {
+            enabled = line.split_whitespace().last().is_some_and(|v| v != "0x0");
+        } else if line.starts_with("ProxyServer") {
+            if let Some(pos) = line.find("REG_SZ") {
+                server = line[pos + 6..].trim().to_string();
+            }
+        }
+    }
+    if !enabled || server.is_empty() {
+        return None;
+    }
+    // Either "host:port" or a per-scheme map such as "http=host:port;https=host:port".
+    let raw = server.trim();
+    let host = raw
+        .split(';')
+        .filter_map(|part| part.split_once('=').map(|(_, value)| value))
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .to_string();
+    if host.is_empty() {
+        return None;
+    }
+    normalize_proxy(&format!("http://{host}")).ok()
+}
+
+#[cfg(not(any(target_os = "android", target_os = "linux", target_os = "windows")))]
 fn platform_proxy() -> Option<String> { None }
 
 pub(crate) fn connection_error(error: &reqwest::Error) -> &'static str {

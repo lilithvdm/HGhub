@@ -415,16 +415,26 @@ impl Network {
         }
         let addrs = tokio::select! {
             _ = cancel.cancelled() => return Err(PluginError::cancelled()),
-            value = network_policy::resolve_target(target, strict) => value.map_err(|e| PluginError::new("NETWORK", e))?,
+            value = network_policy::resolve_target(target, strict) => value,
         };
-        let builder = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .referer(false)
             .connect_timeout(Duration::from_secs(10))
             .pool_idle_timeout(Duration::from_secs(45))
             .pool_max_idle_per_host(6)
-            .user_agent("HGhub/HPP-dev")
-            .resolve_to_addrs(target.host_str().unwrap(), &addrs);
+            .user_agent("HGhub/HPP-dev");
+        match addrs {
+            Ok(addrs) => {
+                if let Some(host) = target.host_str() {
+                    builder = builder.resolve_to_addrs(host, &addrs);
+                }
+            }
+            // Through a proxy the exit node resolves names, so a blocked or
+            // poisoned local lookup must not fail the request itself.
+            Err(_) if crate::proxy::mode() != crate::proxy::Mode::Off => {}
+            Err(e) => return Err(PluginError::new("NETWORK", e)),
+        }
         let client = crate::proxy::configure(builder, &crate::proxy::snapshot())
             .map_err(|e| PluginError::new("NETWORK", e))?
             .build()

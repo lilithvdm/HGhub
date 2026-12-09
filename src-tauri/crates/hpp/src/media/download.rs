@@ -39,11 +39,16 @@ const RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// 把 `url` 指向的整集写入 `dest`，返回写入字节数。
 pub async fn episode(url: &str, dest: &Path, progress: &(dyn Fn(Progress) + Sync)) -> Result<u64> {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(std::time::Duration::from_secs(120))
-        .build()
-        .map_err(|_| PluginError::internal("无法创建下载客户端"))?;
+    // Downloads obey the same route as playback, so a system/custom proxy is
+    // honoured instead of silently going direct.
+    let config = crate::proxy::snapshot();
+    let client = crate::proxy::configure(
+        reqwest::Client::builder().timeout(std::time::Duration::from_secs(120)),
+        &config,
+    )
+    .map_err(|_| PluginError::internal("无法创建下载客户端"))?
+    .build()
+    .map_err(|_| PluginError::internal("无法创建下载客户端"))?;
     let mut target = url.to_string();
     let mut text = String::new();
     for _ in 0..DEPTH {

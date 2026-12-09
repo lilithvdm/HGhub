@@ -63,6 +63,8 @@ struct Session {
     resources: Mutex<Vec<Resource>>,
     expires_at: Option<u64>,
     cache: preload::Cache,
+    /// Segment order of the last media playlist, used by the read-ahead window.
+    playlists: Mutex<Option<Vec<usize>>>,
 }
 #[derive(Clone, PartialEq)]
 struct Resource {
@@ -315,6 +317,7 @@ impl PluginManager {
             resources: Mutex::new(vec![]),
             expires_at: None,
             cache: Default::default(),
+            playlists: Mutex::new(None),
         });
         let id = uuid::Uuid::new_v4().to_string();
         let mut urls = vec![];
@@ -644,6 +647,7 @@ impl PluginManager {
             resources: Mutex::new(vec![]),
             expires_at: playback["expiresAt"].as_u64(),
             cache: Default::default(),
+            playlists: Mutex::new(None),
         });
         let root = session.register(resource(
             &provider,
@@ -812,7 +816,11 @@ async fn serve_resource(
             _ = session.cancel.cancelled() => return Err(PluginError::cancelled()),
             value = gate.clone().acquire_owned() => value.map_err(|_| PluginError::cancelled())?,
         };
+        let read_ahead = resource.kind == "segment";
         let response = proxy(&manager, &session, &id, resource, method, headers).await?;
+        if read_ahead {
+            preload::ahead(&manager, &session, &id, index);
+        }
         let (parts, body) = response.into_parts();
         // Keep the permit for the streamed body, not only until response headers.
         let stream = body.into_data_stream().map(move |chunk| {
@@ -1015,6 +1023,13 @@ async fn proxy_upstream(
         })?
         .into_bytes();
         content_type = "application/vnd.apple.mpegurl".into();
+        // One connection is throttled by these hosts, so remember the segment
+        // order and start filling the next AHEAD segments over several links.
+        preload::remember_playlist(
+            session,
+            std::str::from_utf8(&data).unwrap_or_default(),
+        );
+        preload::ahead_from(manager, session, id, 0);
     }
     if r.subtitle_format.as_deref() == Some("srt") {
         data = subtitles::srt_to_vtt(&data, &content_type)?;

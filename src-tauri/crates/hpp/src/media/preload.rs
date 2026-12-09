@@ -3,8 +3,15 @@ use super::*;
 use axum::body::{to_bytes, Bytes};
 use std::time::Instant;
 
-const BUDGET: usize = 16 * 1024 * 1024;
+const BUDGET: usize = 96 * 1024 * 1024;
 const PREFIX: usize = 2 * 1024 * 1024;
+/// Segments kept hot ahead of the play head. One upstream connection is
+/// throttled per connection by most of these hosts, so the window is what turns
+/// a 55 KB/s crawl into a 300 KB/s+ stream.
+const AHEAD: usize = 10;
+const AHEAD_WORKERS: usize = 6;
+static WINDOW: once_cell::sync::Lazy<tokio::sync::Semaphore> =
+    once_cell::sync::Lazy::new(|| tokio::sync::Semaphore::new(AHEAD_WORKERS));
 
 #[derive(Clone)]
 struct Entry {
@@ -22,12 +29,78 @@ pub(super) struct Cache {
     entries: Mutex<Vec<Entry>>,
     pending: tokio::sync::Mutex<()>,
     cancel: Mutex<Option<CancellationToken>>,
+    /// Segments a background window is already fetching, so the same segment is
+    /// never pulled twice in parallel.
+    inflight: Mutex<std::collections::HashSet<usize>>,
 }
 impl Cache {
     pub(super) fn cancel(&self) {
         if let Some(token) = self.cancel.lock().unwrap().take() {
             token.cancel();
         }
+    }
+    fn claim(&self, index: usize) -> bool {
+        self.inflight.lock().unwrap().insert(index)
+    }
+    fn release(&self, index: usize) {
+        self.inflight.lock().unwrap().remove(&index);
+    }
+}
+
+/// Remember the segment order of the last media playlist a session served, so
+/// the read-ahead window knows what comes next.
+pub(super) fn remember_playlist(session: &Arc<Session>, text: &str) {
+    if !text.contains("#EXTINF:") || !text.contains("#EXT-X-ENDLIST") {
+        return;
+    }
+    if text.contains("BYTERANGE") {
+        return;
+    }
+    let id = |raw: &str| raw.trim().split('?').next()?.rsplit('/').next()?.parse::<usize>().ok();
+    let order: Vec<usize> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(id)
+        .collect();
+    if order.len() < 2 {
+        return;
+    }
+    *session.playlists.lock().unwrap() = Some(order);
+}
+
+/// Keep `AHEAD` segments after `start` in flight, several at a time.
+pub(super) fn ahead_from(
+    manager: &Arc<PluginManager>,
+    session: &Arc<Session>,
+    id: &str,
+    start: usize,
+) {
+    let order = session.playlists.lock().unwrap().clone();
+    let Some(order) = order else { return };
+    if start >= order.len() {
+        return;
+    }
+    for target in order[start..].iter().copied().take(AHEAD) {
+        if !session.cache.claim(target) {
+            continue;
+        }
+        let manager = manager.clone();
+        let session = session.clone();
+        let id = id.to_string();
+        tokio::spawn(async move {
+            let _ = manager.warm_window(&session, &id, target).await;
+            session.cache.release(target);
+        });
+    }
+}
+
+/// Once the player asks for a segment, refill the window after it.
+pub(super) fn ahead(manager: &Arc<PluginManager>, session: &Arc<Session>, id: &str, index: usize) {
+    let order = session.playlists.lock().unwrap().clone();
+    let Some(order) = order else { return };
+    if let Some(position) = order.iter().position(|item| *item == index) {
+        ahead_from(manager, session, id, position + 1);
     }
 }
 
@@ -283,6 +356,33 @@ impl PluginManager {
             return Err(PluginError::cancelled());
         }
         let _pending = tokio::select! { _ = cancel.cancelled() => return Err(PluginError::cancelled()), value = session.cache.pending.lock() => value };
+        self.warm_locked(session, id, index, range, cancel).await
+    }
+
+    /// Read-ahead fetch: runs while the player is playing and skips the warmup
+    /// lock, so the window fills over several connections at once.
+    async fn warm_window(
+        self: &Arc<Self>,
+        session: &Arc<Session>,
+        id: &str,
+        index: usize,
+    ) -> Result<Bytes> {
+        let cancel = session.cancel.clone();
+        let _permit = tokio::select! {
+            _ = cancel.cancelled() => return Err(PluginError::cancelled()),
+            value = WINDOW.acquire() => value.map_err(|_| PluginError::cancelled())?,
+        };
+        self.warm_locked(session, id, index, None, &cancel).await
+    }
+
+    async fn warm_locked(
+        self: &Arc<Self>,
+        session: &Arc<Session>,
+        id: &str,
+        index: usize,
+        range: Option<String>,
+        cancel: &CancellationToken,
+    ) -> Result<Bytes> {
         let r = session
             .resources
             .lock()
@@ -388,7 +488,7 @@ impl PluginManager {
                 })
                 .sum();
             for (other_id, other) in all.iter() {
-                if retained + data.len() <= 64 * 1024 * 1024 {
+                if retained + data.len() <= 192 * 1024 * 1024 {
                     break;
                 }
                 if other_id == id {
