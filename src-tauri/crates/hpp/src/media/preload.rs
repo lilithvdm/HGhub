@@ -8,8 +8,10 @@ const PREFIX: usize = 2 * 1024 * 1024;
 /// Segments kept hot ahead of the play head. One upstream connection is
 /// throttled per connection by most of these hosts, so the window is what turns
 /// a 55 KB/s crawl into a 300 KB/s+ stream.
-const AHEAD: usize = 10;
-const AHEAD_WORKERS: usize = 6;
+/// A 1080p AV pulls ~400 KB/s; with one connection shaped to ~55 KB/s the
+/// window has to be wide enough that the links add up to more than the bitrate.
+const AHEAD: usize = 12;
+const AHEAD_WORKERS: usize = 12;
 static WINDOW: once_cell::sync::Lazy<tokio::sync::Semaphore> =
     once_cell::sync::Lazy::new(|| tokio::sync::Semaphore::new(AHEAD_WORKERS));
 
