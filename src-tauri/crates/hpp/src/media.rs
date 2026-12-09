@@ -31,8 +31,11 @@ use tokio_util::sync::CancellationToken;
 const MAX_RESOURCE: usize = 8 * 1024 * 1024;
 static MEDIA_TRANSFERS: once_cell::sync::Lazy<Arc<tokio::sync::Semaphore>> =
     once_cell::sync::Lazy::new(|| Arc::new(tokio::sync::Semaphore::new(24)));
+/// 封面和剧照同样按连接限速，而首页一屏就有十几张、详情页一次几十张。只给 2 条时
+/// 缩略图一张一张排队，看起来像「整个页面都在转圈」。8 条配上 WebView 缓存后，
+/// 一屏图在隧道上也就是几百毫秒到一两秒。
 static IMAGE_TRANSFERS: once_cell::sync::Lazy<Arc<tokio::sync::Semaphore>> =
-    once_cell::sync::Lazy::new(|| Arc::new(tokio::sync::Semaphore::new(2)));
+    once_cell::sync::Lazy::new(|| Arc::new(tokio::sync::Semaphore::new(8)));
 pub mod download;
 mod preload;
 mod refresh;
@@ -855,7 +858,17 @@ async fn proxy(
     if let Some(response) = preload::cached(manager, session, id, &r, &method, &incoming).await? {
         return Ok(response);
     }
-    proxy_upstream(manager, session, id, r, method, incoming, MAX_RESOURCE).await
+    let is_image = r.kind == "image";
+    let mut response = proxy_upstream(manager, session, id, r, method, incoming, MAX_RESOURCE).await?;
+    // 封面/剧照每次回到列表页都会重新请求；允许 WebView 缓存一天，重进页面就不再
+    // 走那条按连接限速的上游。会话 ID 与 `?v=` 版本号已经保证换源/换会话时 URL 变化。
+    if is_image && response.status().is_success() {
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("public, max-age=86400"),
+        );
+    }
+    Ok(response)
 }
 async fn proxy_upstream(
     manager: &Arc<PluginManager>,

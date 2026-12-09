@@ -39,40 +39,18 @@ const RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// 把 `url` 指向的整集写入 `dest`，返回写入字节数。
 pub async fn episode(url: &str, dest: &Path, progress: &(dyn Fn(Progress) + Sync)) -> Result<u64> {
-    // Downloads obey the same route as playback, so a system/custom proxy is
-    // honoured instead of silently going direct.
-    let config = crate::proxy::snapshot();
-    let client = crate::proxy::configure(
-        reqwest::Client::builder().timeout(std::time::Duration::from_secs(120)),
-        &config,
-    )
-    .map_err(|_| PluginError::internal("无法创建下载客户端"))?
-    .build()
-    .map_err(|_| PluginError::internal("无法创建下载客户端"))?;
-    let mut direct = None;
+    // 这里的 url 一律是本机媒体代理（`http://127.0.0.1:<port>/hpp/...`），上游怎么走
+    // 由代理自己按资源逐个决定（系统 PAC/自定义代理都在那条路径上）。下载请求再套一层
+    // 用户代理就会把自己的 localhost 绕进隧道：既慢，又在代理没开时直接失败。
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .no_proxy()
+        .build()
+        .map_err(|_| PluginError::internal("无法创建下载客户端"))?;
     let mut target = url.to_string();
     let mut text = String::new();
     for _ in 0..DEPTH {
-        text = match fetch_retry(&client, &target).await {
-            Ok(text) => text,
-            // The proxy may not reach this host at all; the local path usually can.
-            Err(error) if crate::proxy::mode() != crate::proxy::Mode::Off => {
-                let fallback = direct.get_or_insert_with(|| {
-                    reqwest::Client::builder()
-                        .timeout(std::time::Duration::from_secs(120))
-                        .no_proxy()
-                        .build()
-                });
-                match fallback {
-                    Ok(fallback) => match fetch_retry(fallback, &target).await {
-                        Ok(text) => text,
-                        Err(_) => return Err(error),
-                    },
-                    Err(_) => return Err(error),
-                }
-            }
-            Err(error) => return Err(error),
-        };
+        text = fetch_retry(&client, &target).await?;
         match variant(&text) {
             Some(next) => target = next,
             None => break,

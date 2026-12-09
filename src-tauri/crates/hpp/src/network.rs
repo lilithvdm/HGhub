@@ -23,6 +23,11 @@ use url::Url;
 mod api;
 pub use api::Queue;
 
+/// How long one origin's client (and its validated DNS answers) is reused. The
+/// old one-minute window forced a fresh DNS lookup and TLS handshake every minute,
+/// which on a slow tunnel is a visible stall on every request after the pause.
+const POOL_TTL: Duration = Duration::from_secs(300);
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SavedCookie {
@@ -411,13 +416,11 @@ impl Network {
             direct,
             target.origin().ascii_serialization()
         );
-        let mut pools = tokio::select! {
-            _ = cancel.cancelled() => return Err(PluginError::cancelled()),
-            guard = self.clients.lock() => guard,
-        };
-        pools.retain(|_, (created, _)| created.elapsed() < Duration::from_secs(60));
-        if let Some((_, client)) = pools.get(&key) {
-            return Ok(client.clone());
+        // The pool holds one client per origin. Looking it up first, and only then
+        // resolving, keeps a slow DNS lookup for a *different* origin off the lock
+        // — otherwise one unresponsive host stalls every request in the app.
+        if let Some(client) = self.pooled(&key).await {
+            return Ok(client);
         }
         let addrs = tokio::select! {
             _ = cancel.cancelled() => return Err(PluginError::cancelled()),
@@ -442,13 +445,25 @@ impl Network {
             Err(e) => return Err(PluginError::new("NETWORK", e)),
         }
         let client = if direct {
-            builder
+            // A retry that bypasses the proxy must also ignore proxy environment
+            // variables; leaving the builder untouched would silently re-enter them.
+            crate::proxy::configure(builder, &crate::proxy::Route::Direct)
+                .map_err(|e| PluginError::new("NETWORK", e))?
         } else {
-            crate::proxy::configure(builder, &crate::proxy::snapshot())
+            let route = crate::proxy::resolve_route(&crate::proxy::snapshot(), target).await;
+            crate::proxy::configure(builder, &route)
                 .map_err(|e| PluginError::new("NETWORK", e))?
         }
         .build()
         .map_err(|_| PluginError::new("NETWORK", "无法创建 HTTP 客户端"))?;
+        let mut pools = tokio::select! {
+            _ = cancel.cancelled() => return Err(PluginError::cancelled()),
+            guard = self.clients.lock() => guard,
+        };
+        // Another task may have built the same origin while this one resolved.
+        if let Some((_, existing)) = pools.get(&key) {
+            return Ok(existing.clone());
+        }
         if pools.len() >= 32 {
             if let Some(oldest) = pools
                 .iter()
@@ -461,6 +476,14 @@ impl Network {
         pools.insert(key, (Instant::now(), client.clone()));
         Ok(client)
     }
+
+    /// A client whose validated DNS answers are still fresh, if one exists.
+    async fn pooled(&self, key: &str) -> Option<reqwest::Client> {
+        let mut pools = self.clients.lock().await;
+        pools.retain(|_, (created, _)| created.elapsed() < POOL_TTL);
+        pools.get(key).map(|(_, client)| client.clone())
+    }
+
     pub async fn request(
         &self,
         raw: &str,
