@@ -397,12 +397,18 @@ impl Network {
     }
     // A pool is bound to validated DNS answers and the effective network policy.
     // Revalidate periodically; never reuse a pool across proxy/security changes.
-    async fn client(&self, target: &Url, cancel: &CancellationToken) -> Result<reqwest::Client> {
+    async fn client(
+        &self,
+        target: &Url,
+        cancel: &CancellationToken,
+        direct: bool,
+    ) -> Result<reqwest::Client> {
         let strict = self.strict();
         let key = format!(
-            "{}:{}:{}",
+            "{}:{}:{}:{}",
             crate::proxy::generation(),
             strict,
+            direct,
             target.origin().ascii_serialization()
         );
         let mut pools = tokio::select! {
@@ -435,10 +441,14 @@ impl Network {
             Err(_) if crate::proxy::mode() != crate::proxy::Mode::Off => {}
             Err(e) => return Err(PluginError::new("NETWORK", e)),
         }
-        let client = crate::proxy::configure(builder, &crate::proxy::snapshot())
-            .map_err(|e| PluginError::new("NETWORK", e))?
-            .build()
-            .map_err(|_| PluginError::new("NETWORK", "无法创建 HTTP 客户端"))?;
+        let client = if direct {
+            builder
+        } else {
+            crate::proxy::configure(builder, &crate::proxy::snapshot())
+                .map_err(|e| PluginError::new("NETWORK", e))?
+        }
+        .build()
+        .map_err(|_| PluginError::new("NETWORK", "无法创建 HTTP 客户端"))?;
         if pools.len() >= 32 {
             if let Some(oldest) = pools
                 .iter()

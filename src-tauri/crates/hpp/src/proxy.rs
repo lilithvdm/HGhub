@@ -166,9 +166,34 @@ pub(crate) fn configure(builder: reqwest::ClientBuilder, config: &Config) -> Res
             .or_else(platform_proxy),
     };
     match explicit {
-        Some(url) => Ok(builder.no_proxy().proxy(reqwest::Proxy::all(url).map_err(|_| "代理配置无效")?)),
+        Some(url) => {
+            let builder = builder.no_proxy();
+            // Windows keeps a bypass list next to the proxy itself. Honouring it
+            // is what stops domestic hosts from being dragged through a foreign
+            // exit node and timing out ("连接超时，请检查代理与网络").
+            let builder = match bypass_list().and_then(|list| reqwest::NoProxy::from_string(&list)) {
+                Some(bypass) => builder.no_proxy(bypass),
+                None => builder,
+            };
+            Ok(builder.proxy(reqwest::Proxy::all(url).map_err(|_| "代理配置无效")?))
+        }
         None => Ok(builder),
     }
+}
+
+/// Patterns that must bypass the proxy, in reqwest's `NoProxy` syntax.
+#[cfg(windows)]
+fn bypass_list() -> Option<String> {
+    wininet_bypass()
+}
+
+#[cfg(not(windows))]
+fn bypass_list() -> Option<String> {
+    std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| value.replace(';', ","))
 }
 
 #[cfg(target_os = "android")]
@@ -280,6 +305,52 @@ fn wininet_proxy() -> Option<String> {
 
 #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "windows")))]
 fn platform_proxy() -> Option<String> { None }
+
+/// `ProxyOverride` from the same registry key, translated into the entries
+/// reqwest understands (`<local>` dropped, `10.*` turned into a CIDR).
+#[cfg(windows)]
+fn wininet_bypass() -> Option<String> {
+    let out = std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            "/v",
+            "ProxyOverride",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let raw = text
+        .lines()
+        .find(|line| line.contains("ProxyOverride"))?
+        .split("REG_SZ")
+        .nth(1)?
+        .trim();
+    let mut entries: Vec<String> = Vec::new();
+    for item in raw.split(';').map(str::trim).filter(|item| !item.is_empty()) {
+        if item.eq_ignore_ascii_case("<local>") || item == "*" {
+            continue;
+        }
+        let entry = if let Some(rest) = item.strip_prefix("*.") {
+            format!(".{rest}")
+        } else if let Some(prefix) = item.strip_suffix(".*") {
+            let octets = prefix.split('.').filter(|part| part.parse::<u8>().is_ok()).count();
+            let bits = (octets * 8).min(32);
+            let mut base: Vec<String> = prefix.split('.').map(str::to_string).collect();
+            while base.len() < 4 { base.push("0".into()); }
+            format!("{}/{bits}", base.join("."))
+        } else {
+            item.to_string()
+        };
+        if !entries.contains(&entry) {
+            entries.push(entry);
+        }
+    }
+    (!entries.is_empty()).then(|| entries.join(","))
+}
 
 pub(crate) fn connection_error(error: &reqwest::Error) -> &'static str {
     if error.is_timeout() { "连接超时，请检查代理与网络" }

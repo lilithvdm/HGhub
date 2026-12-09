@@ -13,6 +13,7 @@ struct Permits {
     _host: OwnedSemaphorePermit,
 }
 
+#[derive(Clone)]
 pub(super) struct Outgoing {
     target: Url,
     method: Method,
@@ -122,16 +123,32 @@ impl Network {
             None
         };
         self.check_cooldown(host)?;
-        let client = self.client(&outgoing.target, cancel).await?;
-        let mut request = client
-            .request(outgoing.method, outgoing.target.clone())
-            .headers(outgoing.headers);
-        if let Some(body) = outgoing.body {
-            request = request.body(body);
-        }
-        let mut response = tokio::select! {
+        let client = self.client(&outgoing.target, cancel, false).await?;
+        let attempt = |client: reqwest::Client| {
+            let mut request = client
+                .request(outgoing.method.clone(), outgoing.target.clone())
+                .headers(outgoing.headers.clone());
+            if let Some(body) = outgoing.body.clone() {
+                request = request.body(body);
+            }
+            request.send()
+        };
+        let mut response = match tokio::select! {
             _ = cancel.cancelled() => return Err(PluginError::cancelled()),
-            value = request.send() => value.map_err(|e| PluginError::new("NETWORK", crate::proxy::connection_error(&e)))?,
+            value = attempt(client) => value,
+        } {
+            Ok(response) => response,
+            // A foreign exit node cannot reach every host, and some hosts only
+            // answer on the local path. Retrying once without the proxy keeps a
+            // single unreachable site from failing with "连接超时".
+            Err(error) if crate::proxy::mode() != crate::proxy::Mode::Off && (error.is_timeout() || error.is_connect()) => {
+                let direct = self.client(&outgoing.target, cancel, true).await?;
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err(PluginError::cancelled()),
+                    value = attempt(direct) => value.map_err(|e| PluginError::new("NETWORK", crate::proxy::connection_error(&e)))?,
+                }
+            }
+            Err(error) => return Err(PluginError::new("NETWORK", crate::proxy::connection_error(&error))),
         };
         if self.receive_cookies(
             &outgoing.target,

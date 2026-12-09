@@ -49,10 +49,30 @@ pub async fn episode(url: &str, dest: &Path, progress: &(dyn Fn(Progress) + Sync
     .map_err(|_| PluginError::internal("无法创建下载客户端"))?
     .build()
     .map_err(|_| PluginError::internal("无法创建下载客户端"))?;
+    let mut direct = None;
     let mut target = url.to_string();
     let mut text = String::new();
     for _ in 0..DEPTH {
-        text = fetch_retry(&client, &target).await?;
+        text = match fetch_retry(&client, &target).await {
+            Ok(text) => text,
+            // The proxy may not reach this host at all; the local path usually can.
+            Err(error) if crate::proxy::mode() != crate::proxy::Mode::Off => {
+                let fallback = direct.get_or_insert_with(|| {
+                    reqwest::Client::builder()
+                        .timeout(std::time::Duration::from_secs(120))
+                        .no_proxy()
+                        .build()
+                });
+                match fallback {
+                    Ok(fallback) => match fetch_retry(fallback, &target).await {
+                        Ok(text) => text,
+                        Err(_) => return Err(error),
+                    },
+                    Err(_) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        };
         match variant(&text) {
             Some(next) => target = next,
             None => break,
