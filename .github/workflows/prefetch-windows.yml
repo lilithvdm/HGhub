@@ -27,7 +27,7 @@ jobs:
       - name: 版本号
         shell: bash
         run: |
-          V=0.0.15
+          V=0.0.16
           node -e "const fs=require('fs');for(const p of ['src-tauri/tauri.conf.json','package.json']){const j=JSON.parse(fs.readFileSync(p));j.version=process.argv[1];fs.writeFileSync(p,JSON.stringify(j,null,2)+'\n')}" "$V"
 
       - uses: pnpm/action-setup@v4
